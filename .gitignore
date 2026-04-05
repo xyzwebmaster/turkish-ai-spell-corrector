@@ -1,0 +1,6 @@
+*.obj
+*.pdb
+*.ilk
+compile.bat
+test_etiketler.txt
+test_sonuc.txt

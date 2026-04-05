@@ -1,0 +1,725 @@
+// -*- coding: utf-8 -*-
+// Turkish Spell Corrector — C++ / Win32 GUI / ONNX Runtime / Multi-thread
+// ========================================================================
+// Seq2Seq + Bahdanau Attention AI modeli ile Türkçe yazım düzeltme.
+// Encoder + Decoder ONNX modelleri, DirectML GPU desteği.
+//
+// Derleme (MSVC):
+//   cl /O2 /EHsc /std:c++17 /utf-8 /I"C:\onnxruntime\include"
+//      /Fe:spell_corrector.exe spell_corrector_gui.cpp
+//      /link /SUBSYSTEM:WINDOWS /LIBPATH:"C:\onnxruntime\lib"
+//      onnxruntime.lib comdlg32.lib user32.lib gdi32.lib comctl32.lib shell32.lib
+
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#define NOMINMAX
+
+#include <windows.h>
+#include <commdlg.h>
+#include <commctrl.h>
+
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include <fstream>
+#include <sstream>
+#include <algorithm>
+#include <thread>
+#include <mutex>
+#include <atomic>
+#include <cmath>
+
+// ONNX Runtime + DirectML (GPU)
+#include <onnxruntime_cxx_api.h>
+#include <dml_provider_factory.h>
+
+#pragma comment(lib, "onnxruntime")
+#pragma comment(lib, "comdlg32")
+#pragma comment(lib, "comctl32")
+#pragma comment(lib, "user32")
+#pragma comment(lib, "gdi32")
+#pragma comment(lib, "shell32")
+
+// ==============================================================================
+// JSON PARSER (minimal — vocab.json ve model_info.json icin)
+// ==============================================================================
+
+static std::string read_file(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f.is_open()) return "";
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+static std::unordered_map<std::string, std::string> parse_json_flat(const std::string& json, const std::string& section = "") {
+    std::unordered_map<std::string, std::string> result;
+    std::string target = json;
+
+    if (!section.empty()) {
+        size_t pos = target.find("\"" + section + "\"");
+        if (pos != std::string::npos) {
+            pos = target.find('{', pos);
+            if (pos != std::string::npos) {
+                int depth = 1;
+                size_t end = pos + 1;
+                while (end < target.size() && depth > 0) {
+                    if (target[end] == '{') depth++;
+                    else if (target[end] == '}') depth--;
+                    end++;
+                }
+                target = target.substr(pos + 1, end - pos - 2);
+            }
+        }
+    }
+
+    size_t i = 0;
+    while (i < target.size()) {
+        size_t ks = target.find('"', i);
+        if (ks == std::string::npos) break;
+        size_t ke = target.find('"', ks + 1);
+        if (ke == std::string::npos) break;
+        std::string key = target.substr(ks + 1, ke - ks - 1);
+
+        size_t colon = target.find(':', ke + 1);
+        if (colon == std::string::npos) break;
+
+        size_t vs = colon + 1;
+        while (vs < target.size() && (target[vs] == ' ' || target[vs] == '\t' || target[vs] == '\n' || target[vs] == '\r')) vs++;
+
+        std::string value;
+        if (vs < target.size() && target[vs] == '"') {
+            size_t ve = target.find('"', vs + 1);
+            if (ve == std::string::npos) break;
+            value = target.substr(vs + 1, ve - vs - 1);
+            // Unicode escape decode
+            std::string decoded;
+            for (size_t j = 0; j < value.size(); j++) {
+                if (value[j] == '\\' && j + 5 < value.size() && value[j + 1] == 'u') {
+                    unsigned int cp = 0;
+                    for (int k = 0; k < 4; k++) {
+                        char c = value[j + 2 + k];
+                        cp <<= 4;
+                        if (c >= '0' && c <= '9') cp |= c - '0';
+                        else if (c >= 'a' && c <= 'f') cp |= c - 'a' + 10;
+                        else if (c >= 'A' && c <= 'F') cp |= c - 'A' + 10;
+                    }
+                    if (cp < 0x80) decoded += (char)cp;
+                    else if (cp < 0x800) { decoded += (char)(0xC0 | (cp >> 6)); decoded += (char)(0x80 | (cp & 0x3F)); }
+                    else { decoded += (char)(0xE0 | (cp >> 12)); decoded += (char)(0x80 | ((cp >> 6) & 0x3F)); decoded += (char)(0x80 | (cp & 0x3F)); }
+                    j += 5;
+                } else {
+                    decoded += value[j];
+                }
+            }
+            value = decoded;
+            i = ve + 1;
+        } else if (vs < target.size() && target[vs] == '{') {
+            int depth = 1;
+            size_t ve = vs + 1;
+            while (ve < target.size() && depth > 0) {
+                if (target[ve] == '{') depth++;
+                else if (target[ve] == '}') depth--;
+                ve++;
+            }
+            i = ve;
+            continue;
+        } else {
+            size_t ve = target.find_first_of(",}\n\r", vs);
+            if (ve == std::string::npos) ve = target.size();
+            value = target.substr(vs, ve - vs);
+            while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) value.pop_back();
+            i = ve;
+        }
+
+        result[key] = value;
+        i = target.find(',', i);
+        if (i == std::string::npos) break;
+        i++;
+    }
+
+    return result;
+}
+
+// ==============================================================================
+// UTF-8 / UTF-16 DÖNÜŞÜM
+// ==============================================================================
+
+static std::string utf16_to_utf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int sz = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    std::string r(sz - 1, 0);
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, &r[0], sz, nullptr, nullptr);
+    return r;
+}
+
+static std::wstring utf8_to_utf16(const std::string& s) {
+    if (s.empty()) return {};
+    int sz = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    std::wstring r(sz - 1, 0);
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, &r[0], sz);
+    return r;
+}
+
+// ==============================================================================
+// GLOBAL DURUM
+// ==============================================================================
+
+static HWND g_hwnd = nullptr;
+static HWND g_editDosya = nullptr;
+static HWND g_editLog = nullptr;
+static HWND g_progress = nullptr;
+static HWND g_btnSec = nullptr;
+static HWND g_btnDuzelt = nullptr;
+
+static std::wstring g_dosyaYolu;
+
+// ONNX Runtime — Encoder + Decoder ayrı session
+static Ort::Env* g_env = nullptr;
+static Ort::Session* g_encSession = nullptr;
+static Ort::Session* g_decSession = nullptr;
+static bool g_modelYuklendi = false;
+
+// Vocab
+static std::unordered_map<std::string, int> g_voc2int;
+static std::unordered_map<int, std::string> g_int2voc;
+static int g_goToken = 97;
+static int g_eosToken = 96;
+static int g_padToken = 95;
+static int g_maxLength = 45;
+static int g_units = 512;
+
+// ==============================================================================
+// GUI HELPERS
+// ==============================================================================
+
+#define IDC_BTN_SEC     1001
+#define IDC_BTN_DUZELT  1002
+#define IDC_EDIT_DOSYA  1003
+#define IDC_EDIT_LOG    1004
+#define IDC_PROGRESS    1005
+
+static std::mutex g_logMutex;
+
+static void log_ekle(const std::wstring& mesaj) {
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    if (!g_editLog) return;
+    int len = GetWindowTextLengthW(g_editLog);
+    SendMessageW(g_editLog, EM_SETSEL, len, len);
+    SendMessageW(g_editLog, EM_REPLACESEL, FALSE, (LPARAM)(mesaj + L"\r\n").c_str());
+}
+
+static void progress_set(int pos, int max_val = 100) {
+    if (!g_progress) return;
+    SendMessageW(g_progress, PBM_SETRANGE32, 0, max_val);
+    SendMessageW(g_progress, PBM_SETPOS, pos, 0);
+}
+
+// ==============================================================================
+// EXE DİZİNİ
+// ==============================================================================
+
+static std::wstring exe_dir() {
+    wchar_t p[MAX_PATH];
+    GetModuleFileNameW(nullptr, p, MAX_PATH);
+    std::wstring d(p);
+    auto pos = d.find_last_of(L"\\/");
+    return (pos != std::wstring::npos) ? d.substr(0, pos) : d;
+}
+
+// ==============================================================================
+// MODEL YÜKLEME (Encoder + Decoder)
+// ==============================================================================
+
+static bool model_yukle() {
+    std::wstring dir = exe_dir();
+    std::string dir8 = utf16_to_utf8(dir);
+
+    // vocab.json yükle
+    std::string vocab_json = read_file(dir8 + "\\vocab.json");
+    if (vocab_json.empty()) {
+        log_ekle(L"HATA: vocab.json bulunamadi!");
+        return false;
+    }
+
+    auto voc = parse_json_flat(vocab_json, "voc2int");
+    for (auto& [k, v] : voc) {
+        int id = 0;
+        try { id = std::stoi(v); } catch (...) { continue; }
+        g_voc2int[k] = id;
+        g_int2voc[id] = k;
+    }
+    log_ekle(L"Sozluk yuklendi: " + std::to_wstring(g_voc2int.size()) + L" karakter");
+
+    // model_info.json yükle
+    std::string info_json = read_file(dir8 + "\\model_info.json");
+    if (!info_json.empty()) {
+        auto info = parse_json_flat(info_json);
+        if (info.count("go_token")) g_goToken = std::stoi(info["go_token"]);
+        if (info.count("eos_token")) g_eosToken = std::stoi(info["eos_token"]);
+        if (info.count("pad_token")) g_padToken = std::stoi(info["pad_token"]);
+        if (info.count("max_length")) g_maxLength = std::stoi(info["max_length"]);
+        if (info.count("units")) g_units = std::stoi(info["units"]);
+    }
+    log_ekle(L"GO=" + std::to_wstring(g_goToken) + L", EOS=" + std::to_wstring(g_eosToken) +
+             L", PAD=" + std::to_wstring(g_padToken) + L", MaxLen=" + std::to_wstring(g_maxLength) +
+             L", Units=" + std::to_wstring(g_units));
+
+    // ONNX modelleri yükle
+    std::wstring enc_path = dir + L"\\encoder.onnx";
+    std::wstring dec_path = dir + L"\\decoder.onnx";
+
+    if (GetFileAttributesW(enc_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        log_ekle(L"HATA: encoder.onnx bulunamadi!");
+        return false;
+    }
+    if (GetFileAttributesW(dec_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        log_ekle(L"HATA: decoder.onnx bulunamadi!");
+        return false;
+    }
+
+    try {
+        g_env = new Ort::Env(ORT_LOGGING_LEVEL_WARNING, "SpellCorrector");
+        Ort::SessionOptions opts;
+        opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+
+        // GPU (DirectML) dene
+        bool gpu_ok = false;
+        try {
+            OrtSessionOptionsAppendExecutionProvider_DML(opts, 0);
+            gpu_ok = true;
+            log_ekle(L"DirectML (GPU) etkinlestirildi.");
+        } catch (...) {
+            log_ekle(L"GPU bulunamadi, CPU kullanilacak.");
+            opts.SetIntraOpNumThreads((int)std::thread::hardware_concurrency());
+        }
+
+        g_encSession = new Ort::Session(*g_env, enc_path.c_str(), opts);
+        log_ekle(L"Encoder yuklendi" + std::wstring(gpu_ok ? L" (GPU)" : L" (CPU)"));
+
+        g_decSession = new Ort::Session(*g_env, dec_path.c_str(), opts);
+        log_ekle(L"Decoder yuklendi" + std::wstring(gpu_ok ? L" (GPU)" : L" (CPU)"));
+
+        g_modelYuklendi = true;
+        return true;
+    } catch (const Ort::Exception& e) {
+        log_ekle(L"ONNX hata: " + utf8_to_utf16(e.what()));
+        return false;
+    }
+}
+
+// ==============================================================================
+// UTF-8 CODEPOINT AYIRMA
+// ==============================================================================
+
+static std::vector<std::string> utf8_chars(const std::string& s) {
+    std::vector<std::string> chars;
+    for (size_t i = 0; i < s.size(); ) {
+        unsigned char c = s[i];
+        int len = 1;
+        if (c < 0x80) len = 1;
+        else if (c < 0xE0) len = 2;
+        else if (c < 0xF0) len = 3;
+        else len = 4;
+        if (i + len <= s.size())
+            chars.push_back(s.substr(i, len));
+        i += len;
+    }
+    return chars;
+}
+
+// ==============================================================================
+// AI INFERENCE — Encoder + Decoder (Token-by-Token)
+// ==============================================================================
+
+static std::string cumle_duzelt(const std::string& cumle) {
+    if (!g_encSession || !g_decSession || cumle.empty()) return cumle;
+
+    // Input: <GO> + karakter IDs + <EOS>
+    std::vector<int64_t> input_ids;
+    input_ids.push_back(g_goToken);
+
+    auto chars = utf8_chars(cumle);
+    for (auto& ch : chars) {
+        auto it = g_voc2int.find(ch);
+        if (it != g_voc2int.end()) {
+            input_ids.push_back(it->second);
+        }
+    }
+    input_ids.push_back(g_eosToken);
+
+    // Encoder ONNX sabit loop uzunluğu — input'u pad'le
+    const int FIXED_ENC_SEQ = 50;
+    while ((int)input_ids.size() < FIXED_ENC_SEQ)
+        input_ids.push_back(g_padToken);
+    if ((int)input_ids.size() > FIXED_ENC_SEQ)
+        input_ids.resize(FIXED_ENC_SEQ);
+
+    try {
+        Ort::MemoryInfo mem_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+        Ort::AllocatorWithDefaultOptions allocator;
+
+        // ===== ENCODER =====
+        std::vector<int64_t> enc_input_shape = {1, (int64_t)input_ids.size()};
+        Ort::Value enc_input = Ort::Value::CreateTensor<int64_t>(
+            mem_info, input_ids.data(), input_ids.size(),
+            enc_input_shape.data(), enc_input_shape.size()
+        );
+
+        // Hidden state: zeros (1, 1, units)
+        std::vector<float> hidden_data(g_units, 0.0f);
+        std::vector<int64_t> hidden_shape = {1, 1, (int64_t)g_units};
+        Ort::Value enc_hidden = Ort::Value::CreateTensor<float>(
+            mem_info, hidden_data.data(), hidden_data.size(),
+            hidden_shape.data(), hidden_shape.size()
+        );
+
+        // Encoder input/output names
+        const char* enc_input_names[] = {"input", "hidden"};
+        const char* enc_output_names[] = {"output", "state"};
+
+        std::vector<Ort::Value> enc_inputs;
+        enc_inputs.push_back(std::move(enc_input));
+        enc_inputs.push_back(std::move(enc_hidden));
+
+        auto enc_outputs = g_encSession->Run(
+            Ort::RunOptions{nullptr},
+            enc_input_names, enc_inputs.data(), 2,
+            enc_output_names, 2
+        );
+
+        // enc_outputs[0] = encoder output (1, seq_len, units)
+        // enc_outputs[1] = encoder state (1, 1, units)
+
+        // Encoder output verisini kopyala (decoder'da kullanılacak)
+        auto enc_out_shape = enc_outputs[0].GetTensorTypeAndShapeInfo().GetShape();
+        int64_t seq_len = enc_out_shape[1];
+        float* enc_out_data = enc_outputs[0].GetTensorMutableData<float>();
+        std::vector<float> enc_out_vec(enc_out_data, enc_out_data + 1 * seq_len * g_units);
+
+        // Decoder hidden = encoder state
+        float* enc_state_data = enc_outputs[1].GetTensorMutableData<float>();
+        std::vector<float> dec_hidden_vec(enc_state_data, enc_state_data + 1 * 1 * g_units);
+
+        // ===== DECODER (token-by-token) =====
+        const char* dec_input_names[] = {"input", "hidden", "enc_output"};
+        const char* dec_output_names[] = {"output", "state"};
+
+        int64_t current_token = g_goToken;
+        std::string result;
+
+        for (int step = 0; step < g_maxLength; step++) {
+            // Decoder input: (1, 1) token
+            std::vector<int64_t> dec_inp_data = {current_token};
+            std::vector<int64_t> dec_inp_shape = {1, 1};
+            Ort::Value dec_input = Ort::Value::CreateTensor<int64_t>(
+                mem_info, dec_inp_data.data(), dec_inp_data.size(),
+                dec_inp_shape.data(), dec_inp_shape.size()
+            );
+
+            // Hidden: (1, 1, units)
+            Ort::Value dec_hidden = Ort::Value::CreateTensor<float>(
+                mem_info, dec_hidden_vec.data(), dec_hidden_vec.size(),
+                hidden_shape.data(), hidden_shape.size()
+            );
+
+            // Encoder output: (1, seq_len, units)
+            std::vector<int64_t> enc_out_shape_v = {1, seq_len, (int64_t)g_units};
+            Ort::Value enc_out_tensor = Ort::Value::CreateTensor<float>(
+                mem_info, enc_out_vec.data(), enc_out_vec.size(),
+                enc_out_shape_v.data(), enc_out_shape_v.size()
+            );
+
+            std::vector<Ort::Value> dec_inputs;
+            dec_inputs.push_back(std::move(dec_input));
+            dec_inputs.push_back(std::move(dec_hidden));
+            dec_inputs.push_back(std::move(enc_out_tensor));
+
+            auto dec_outputs = g_decSession->Run(
+                Ort::RunOptions{nullptr},
+                dec_input_names, dec_inputs.data(), 3,
+                dec_output_names, 2
+            );
+
+            // dec_outputs[0] = logits (1, vocab_size)
+            // dec_outputs[1] = new hidden state (1, 1, units)
+
+            float* logits = dec_outputs[0].GetTensorMutableData<float>();
+            auto logits_shape = dec_outputs[0].GetTensorTypeAndShapeInfo().GetShape();
+            int64_t vocab_sz = logits_shape.back();
+
+            // Argmax
+            int best_id = 0;
+            float best_val = logits[0];
+            for (int64_t v = 1; v < vocab_sz; v++) {
+                if (logits[v] > best_val) {
+                    best_val = logits[v];
+                    best_id = (int)v;
+                }
+            }
+
+            if (best_id == g_eosToken) break;
+
+            auto it = g_int2voc.find(best_id);
+            if (it != g_int2voc.end() && it->second != "<GO>" && it->second != "<PAD>") {
+                result += it->second;
+            }
+
+            current_token = best_id;
+
+            // Yeni hidden state'i güncelle
+            float* new_hidden = dec_outputs[1].GetTensorMutableData<float>();
+            std::copy(new_hidden, new_hidden + 1 * 1 * g_units, dec_hidden_vec.begin());
+        }
+
+        return result.empty() ? cumle : result;
+    } catch (const Ort::Exception& e) {
+        // Hata durumunda orijinal cümleyi döndür
+        return cumle;
+    } catch (...) {
+        return cumle;
+    }
+}
+
+// ==============================================================================
+// DOSYA İŞLEME — MULTI-THREAD
+// ==============================================================================
+
+static void dosya_isle() {
+    if (!g_modelYuklendi) {
+        MessageBoxW(g_hwnd, L"Model yuklenmedi!", L"Hata", MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    std::ifstream fin(g_dosyaYolu.c_str(), std::ios::binary);
+    if (!fin.is_open()) {
+        MessageBoxW(g_hwnd, L"Dosya acilamadi!", L"Hata", MB_OK | MB_ICONERROR);
+        return;
+    }
+    std::string icerik((std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
+    fin.close();
+
+    // BOM atla
+    if (icerik.size() >= 3 && (unsigned char)icerik[0] == 0xEF &&
+        (unsigned char)icerik[1] == 0xBB && (unsigned char)icerik[2] == 0xBF) {
+        icerik = icerik.substr(3);
+    }
+
+    log_ekle(L"Dosya okundu: " + std::to_wstring(icerik.size()) + L" byte");
+
+    // # ile ayır
+    std::vector<std::string> parcalar;
+    {
+        std::string p;
+        for (char c : icerik) {
+            if (c == '#') { parcalar.push_back(p); p.clear(); }
+            else p += c;
+        }
+        parcalar.push_back(p);
+    }
+
+    int toplam = (int)parcalar.size();
+    log_ekle(L"Toplam " + std::to_wstring(toplam) + L" etiket bulundu.");
+    progress_set(0, toplam);
+
+    // ONNX session'lar thread-safe değil, mutex ile koruyoruz
+    std::mutex onnx_mutex;
+    std::atomic<int> islenen{0};
+
+    unsigned int num_threads = std::thread::hardware_concurrency();
+    if (num_threads < 1) num_threads = 4;
+    if ((int)num_threads > toplam) num_threads = toplam;
+    if (num_threads < 1) num_threads = 1;
+
+    log_ekle(L"Islem basliyor (" + std::to_wstring(num_threads) + L" thread)...");
+
+    auto worker = [&](unsigned int tid) {
+        for (int i = (int)tid; i < toplam; i += (int)num_threads) {
+            std::string& parca = parcalar[i];
+            std::string trimmed = parca;
+            while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\n' || trimmed.front() == '\r')) trimmed.erase(trimmed.begin());
+            while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\n' || trimmed.back() == '\r')) trimmed.pop_back();
+
+            if (!trimmed.empty()) {
+                std::string duzeltilmis;
+                {
+                    std::lock_guard<std::mutex> lock(onnx_mutex);
+                    duzeltilmis = cumle_duzelt(trimmed);
+                }
+                parca = duzeltilmis;
+            }
+            islenen.fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+
+    std::vector<std::thread> threads;
+    for (unsigned int t = 0; t < num_threads; t++) {
+        threads.emplace_back(worker, t);
+    }
+
+    // Progress güncelle
+    while (islenen.load(std::memory_order_relaxed) < toplam) {
+        int cur = islenen.load(std::memory_order_relaxed);
+        progress_set(cur, toplam);
+        int pct = toplam > 0 ? (cur * 100 / toplam) : 0;
+        std::wstring title = L"Turkish AI Spell Corrector — %" + std::to_wstring(pct);
+        SetWindowTextW(g_hwnd, title.c_str());
+
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        Sleep(100);
+    }
+
+    for (auto& t : threads) t.join();
+    progress_set(toplam, toplam);
+    SetWindowTextW(g_hwnd, L"Turkish AI Spell Corrector");
+
+    // Birleştir
+    std::string sonuc;
+    for (size_t i = 0; i < parcalar.size(); i++) {
+        if (i > 0) sonuc += '#';
+        sonuc += parcalar[i];
+    }
+
+    // Kaydet
+    std::ofstream fout(g_dosyaYolu.c_str(), std::ios::binary);
+    fout.write(sonuc.c_str(), sonuc.size());
+    fout.close();
+
+    log_ekle(L"Islem tamamlandi! " + std::to_wstring(toplam) + L" etiket duzeltildi.");
+    MessageBoxW(g_hwnd, L"Etiketler AI ile duzeltildi!", L"Tamamlandi", MB_OK | MB_ICONINFORMATION);
+}
+
+// ==============================================================================
+// DOSYA SEÇİCİ
+// ==============================================================================
+
+static void dosya_sec() {
+    wchar_t szFile[MAX_PATH] = {};
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_hwnd;
+    ofn.lpstrFilter = L"Metin Dosyalari (*.txt)\0*.txt\0Tum Dosyalar\0*.*\0";
+    ofn.lpstrFile = szFile;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = L"Duzeltilecek dosyayi secin";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+
+    if (GetOpenFileNameW(&ofn)) {
+        g_dosyaYolu = szFile;
+        SetWindowTextW(g_editDosya, szFile);
+        EnableWindow(g_btnDuzelt, TRUE);
+        log_ekle(L"Dosya secildi: " + g_dosyaYolu);
+    }
+}
+
+// ==============================================================================
+// PENCERE PROSEDÜRÜ
+// ==============================================================================
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_CREATE: {
+        HFONT hFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        HFONT hBold = CreateFontW(-16, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+
+        HWND hTitle = CreateWindowW(L"STATIC", L"Turkish AI Spell Corrector",
+            WS_CHILD | WS_VISIBLE | SS_CENTER, 10, 10, 560, 25, hwnd, nullptr, nullptr, nullptr);
+        SendMessageW(hTitle, WM_SETFONT, (WPARAM)hBold, TRUE);
+
+        CreateWindowW(L"STATIC", L"Dosya:", WS_CHILD | WS_VISIBLE, 10, 45, 45, 22, hwnd, nullptr, nullptr, nullptr);
+        g_editDosya = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_READONLY | ES_AUTOHSCROLL,
+            60, 45, 400, 22, hwnd, (HMENU)IDC_EDIT_DOSYA, nullptr, nullptr);
+        g_btnSec = CreateWindowW(L"BUTTON", L"Sec...", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            470, 44, 100, 24, hwnd, (HMENU)IDC_BTN_SEC, nullptr, nullptr);
+
+        g_btnDuzelt = CreateWindowW(L"BUTTON", L"AI ile Duzelt", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_DISABLED,
+            10, 78, 560, 32, hwnd, (HMENU)IDC_BTN_DUZELT, nullptr, nullptr);
+
+        g_progress = CreateWindowW(PROGRESS_CLASSW, nullptr, WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
+            10, 118, 560, 18, hwnd, (HMENU)IDC_PROGRESS, nullptr, nullptr);
+
+        g_editLog = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL |
+            ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+            10, 145, 560, 245, hwnd, (HMENU)IDC_EDIT_LOG, nullptr, nullptr);
+
+        EnumChildWindows(hwnd, [](HWND child, LPARAM lp) -> BOOL {
+            SendMessageW(child, WM_SETFONT, (WPARAM)lp, TRUE); return TRUE;
+        }, (LPARAM)hFont);
+        SendMessageW(hTitle, WM_SETFONT, (WPARAM)hBold, TRUE);
+
+        // Model yükle (timer ile biraz geciktir)
+        SetTimer(hwnd, 1, 200, nullptr);
+        return 0;
+    }
+
+    case WM_TIMER:
+        KillTimer(hwnd, 1);
+        log_ekle(L"Model yukleniyor...");
+        model_yukle();
+        return 0;
+
+    case WM_COMMAND:
+        if (LOWORD(wParam) == IDC_BTN_SEC) dosya_sec();
+        else if (LOWORD(wParam) == IDC_BTN_DUZELT) {
+            EnableWindow(g_btnSec, FALSE);
+            EnableWindow(g_btnDuzelt, FALSE);
+            dosya_isle();
+            EnableWindow(g_btnSec, TRUE);
+            EnableWindow(g_btnDuzelt, TRUE);
+        }
+        return 0;
+
+    case WM_DESTROY:
+        if (g_encSession) delete g_encSession;
+        if (g_decSession) delete g_decSession;
+        if (g_env) delete g_env;
+        PostQuitMessage(0);
+        return 0;
+
+    default:
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}
+
+// ==============================================================================
+// ANA GİRİŞ
+// ==============================================================================
+
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
+    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_PROGRESS_CLASS };
+    InitCommonControlsEx(&icc);
+
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInstance;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.lpszClassName = L"TurkishSpellAI";
+    wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
+    RegisterClassExW(&wc);
+
+    g_hwnd = CreateWindowExW(0, L"TurkishSpellAI", L"Turkish AI Spell Corrector",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+        CW_USEDEFAULT, CW_USEDEFAULT, 600, 440,
+        nullptr, nullptr, hInstance, nullptr);
+
+    if (!g_hwnd) return 1;
+    ShowWindow(g_hwnd, nCmdShow);
+    UpdateWindow(g_hwnd);
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return (int)msg.wParam;
+}

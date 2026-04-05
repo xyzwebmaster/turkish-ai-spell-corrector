@@ -1,0 +1,1 @@
+{"vocab_size": 99, "embedding_dim": 256, "units": 512, "max_length": 45, "go_token": 97, "eos_token": 96, "pad_token": 95}
