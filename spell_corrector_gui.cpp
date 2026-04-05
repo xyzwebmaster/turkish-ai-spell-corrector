@@ -512,7 +512,77 @@ static void batch_duzelt(std::vector<std::string>& parcalar, int start, int coun
 }
 
 // ==============================================================================
-// DOSYA İŞLEME — BATCH ENCODER + SEQUENTIAL DECODER
+// PROGRESS DOSYASI — Kaldığı yerden devam etme
+// ==============================================================================
+
+// Progress dosya formatı:
+//   Satır 1: kaynak dosya yolu (UTF-8)
+//   Satır 2: toplam etiket sayısı
+//   Satır 3: işlenen etiket sayısı
+//   Satır 4+: işlenmiş etiketler (her satır bir etiket, \n ile ayrılmış)
+
+static std::string progress_path(const std::string& dosya_yolu) {
+    return dosya_yolu + ".progress";
+}
+
+// İlerlemeyi kaydet (her batch sonrası çağrılır)
+static void progress_kaydet(const std::string& prog_path,
+                            const std::string& dosya_yolu,
+                            int toplam,
+                            int islenen,
+                            const std::vector<std::string>& parcalar) {
+    std::ofstream f(prog_path, std::ios::binary);
+    if (!f.is_open()) return;
+    f << dosya_yolu << "\n";
+    f << toplam << "\n";
+    f << islenen << "\n";
+    for (int i = 0; i < islenen && i < (int)parcalar.size(); i++) {
+        // Etiket içindeki \n karakterlerini \x01 ile escape et
+        std::string safe = parcalar[i];
+        for (auto& c : safe) { if (c == '\n') c = '\x01'; }
+        f << safe << "\n";
+    }
+    f.close();
+}
+
+// Kaydedilmiş ilerlemeyi oku — dosya yolu ve etiket sayısı eşleşirse devam et
+static int progress_yukle(const std::string& prog_path,
+                          const std::string& dosya_yolu,
+                          int toplam,
+                          std::vector<std::string>& parcalar) {
+    std::ifstream f(prog_path, std::ios::binary);
+    if (!f.is_open()) return 0;
+
+    std::string saved_path, s_toplam, s_islenen;
+    std::getline(f, saved_path);
+    std::getline(f, s_toplam);
+    std::getline(f, s_islenen);
+
+    // Doğrulama: aynı dosya ve aynı etiket sayısı mı?
+    if (saved_path != dosya_yolu) return 0;
+    int saved_toplam = 0, saved_islenen = 0;
+    try { saved_toplam = std::stoi(s_toplam); saved_islenen = std::stoi(s_islenen); } catch (...) { return 0; }
+    if (saved_toplam != toplam || saved_islenen <= 0 || saved_islenen > toplam) return 0;
+
+    // İşlenmiş etiketleri oku
+    for (int i = 0; i < saved_islenen; i++) {
+        std::string line;
+        if (!std::getline(f, line)) return 0; // Eksik veri — sıfırdan başla
+        // Escape geri al
+        for (auto& c : line) { if (c == '\x01') c = '\n'; }
+        parcalar[i] = line;
+    }
+
+    f.close();
+    return saved_islenen;
+}
+
+static void progress_sil(const std::string& prog_path) {
+    DeleteFileA(prog_path.c_str());
+}
+
+// ==============================================================================
+// DOSYA İŞLEME — BATCH ENCODER + DEVAM ETTİRME
 // ==============================================================================
 
 static void dosya_isle() {
@@ -551,18 +621,47 @@ static void dosya_isle() {
     int toplam = (int)parcalar.size();
     log_ekle(L"Toplam " + std::to_wstring(toplam) + L" etiket bulundu.");
     log_ekle(L"Batch boyutu: " + std::to_wstring(BATCH_SIZE) + L" (GPU batch encoder)");
-    progress_set(0, toplam);
 
-    std::atomic<int> islenen{0};
+    // Kaldığı yerden devam kontrolü
+    std::string dosya8 = utf16_to_utf8(g_dosyaYolu);
+    std::string prog_file = progress_path(dosya8);
+    int baslangic = progress_yukle(prog_file, dosya8, toplam, parcalar);
 
-    log_ekle(L"Batch islem basliyor...");
+    if (baslangic > 0) {
+        int kalan = toplam - baslangic;
+        std::wstring devam_msg = L"Onceki islem " + std::to_wstring(baslangic) + L"/" +
+            std::to_wstring(toplam) + L" etikette kalmis.\n\n" +
+            L"Kaldiginiz yerden devam etmek istiyor musunuz?\n" +
+            L"(" + std::to_wstring(kalan) + L" etiket kaldi)\n\n" +
+            L"Hayir secerseniz basdan baslar.";
 
-    // Worker thread: batch'ler halinde işle
+        int cevap = MessageBoxW(g_hwnd, devam_msg.c_str(), L"Devam Et?",
+                                MB_YESNOCANCEL | MB_ICONQUESTION);
+        if (cevap == IDCANCEL) return;
+        if (cevap == IDNO) baslangic = 0; // Baştan başla
+        else log_ekle(L"Onceki islemden devam ediliyor: " + std::to_wstring(baslangic) + L"/" + std::to_wstring(toplam));
+    }
+
+    progress_set(baslangic, toplam);
+    std::atomic<int> islenen{baslangic};
+
+    log_ekle(L"Batch islem basliyor (" +
+        std::to_wstring(baslangic) + L" -> " + std::to_wstring(toplam) + L")...");
+
+    // Worker thread: batch'ler halinde işle, her batch sonrası progress kaydet
     std::thread worker([&]() {
-        for (int i = 0; i < toplam; i += BATCH_SIZE) {
+        // Başlangıç noktasını BATCH_SIZE'a hizala
+        int start = (baslangic / BATCH_SIZE) * BATCH_SIZE;
+        if (start < baslangic) start = baslangic; // Zaten işlenmiş kısmı atla
+
+        for (int i = start; i < toplam; i += BATCH_SIZE) {
             int count = std::min(BATCH_SIZE, toplam - i);
             batch_duzelt(parcalar, i, count);
-            islenen.fetch_add(count, std::memory_order_relaxed);
+            int done = i + count;
+            islenen.store(done, std::memory_order_relaxed);
+
+            // Her batch sonrası ilerlemeyi diske kaydet
+            progress_kaydet(prog_file, dosya8, toplam, done, parcalar);
         }
     });
 
@@ -597,6 +696,9 @@ static void dosya_isle() {
     std::ofstream fout(g_dosyaYolu.c_str(), std::ios::binary);
     fout.write(sonuc.c_str(), sonuc.size());
     fout.close();
+
+    // Progress dosyasını sil (iş tamamlandı)
+    progress_sil(prog_file);
 
     log_ekle(L"Islem tamamlandi! " + std::to_wstring(toplam) + L" etiket duzeltildi.");
     MessageBoxW(g_hwnd, L"Etiketler AI ile duzeltildi!", L"Tamamlandi", MB_OK | MB_ICONINFORMATION);
