@@ -331,52 +331,138 @@ static std::vector<std::string> utf8_chars(const std::string& s) {
 }
 
 // ==============================================================================
-// AI INFERENCE — Encoder + Decoder (Token-by-Token)
+// AI INFERENCE — Tek etiket (encoder + decoder token-by-token)
 // ==============================================================================
 
-static std::string cumle_duzelt(const std::string& cumle) {
-    if (!g_encSession || !g_decSession || cumle.empty()) return cumle;
+static const int FIXED_ENC_SEQ = 50;
 
-    // Input: <GO> + karakter IDs + <EOS>
-    std::vector<int64_t> input_ids;
-    input_ids.push_back(g_goToken);
-
+// Metin -> padded token ID vektörü
+static std::vector<int64_t> tokenize(const std::string& cumle) {
+    std::vector<int64_t> ids;
+    ids.push_back(g_goToken);
     auto chars = utf8_chars(cumle);
     for (auto& ch : chars) {
         auto it = g_voc2int.find(ch);
-        if (it != g_voc2int.end()) {
-            input_ids.push_back(it->second);
-        }
+        if (it != g_voc2int.end())
+            ids.push_back(it->second);
     }
-    input_ids.push_back(g_eosToken);
+    ids.push_back(g_eosToken);
+    while ((int)ids.size() < FIXED_ENC_SEQ) ids.push_back(g_padToken);
+    if ((int)ids.size() > FIXED_ENC_SEQ) ids.resize(FIXED_ENC_SEQ);
+    return ids;
+}
 
-    // Encoder ONNX sabit loop uzunluğu — input'u pad'le
-    const int FIXED_ENC_SEQ = 50;
-    while ((int)input_ids.size() < FIXED_ENC_SEQ)
-        input_ids.push_back(g_padToken);
-    if ((int)input_ids.size() > FIXED_ENC_SEQ)
-        input_ids.resize(FIXED_ENC_SEQ);
+// Decoder: enc_output + enc_state -> düzeltilmiş metin
+static std::string decode_single(
+    const float* enc_out_ptr, int64_t seq_len,
+    const float* enc_state_ptr,
+    Ort::MemoryInfo& mem_info)
+{
+    std::vector<float> dec_hidden_vec(enc_state_ptr, enc_state_ptr + g_units);
+    std::vector<int64_t> hidden_shape = {1, 1, (int64_t)g_units};
+
+    const char* dec_input_names[] = {"input", "hidden", "enc_output"};
+    const char* dec_output_names[] = {"output", "state"};
+
+    // enc_output kopyası (decoder boyunca sabit)
+    std::vector<float> enc_out_vec(enc_out_ptr, enc_out_ptr + seq_len * g_units);
+
+    int64_t current_token = g_goToken;
+    std::string result;
+
+    for (int step = 0; step < g_maxLength; step++) {
+        std::vector<int64_t> dec_inp_data = {current_token};
+        std::vector<int64_t> dec_inp_shape = {1, 1};
+        Ort::Value dec_input = Ort::Value::CreateTensor<int64_t>(
+            mem_info, dec_inp_data.data(), 1, dec_inp_shape.data(), 2);
+
+        Ort::Value dec_hidden = Ort::Value::CreateTensor<float>(
+            mem_info, dec_hidden_vec.data(), dec_hidden_vec.size(),
+            hidden_shape.data(), hidden_shape.size());
+
+        std::vector<int64_t> eo_shape = {1, seq_len, (int64_t)g_units};
+        Ort::Value enc_out_tensor = Ort::Value::CreateTensor<float>(
+            mem_info, enc_out_vec.data(), enc_out_vec.size(),
+            eo_shape.data(), eo_shape.size());
+
+        std::vector<Ort::Value> dec_inputs;
+        dec_inputs.push_back(std::move(dec_input));
+        dec_inputs.push_back(std::move(dec_hidden));
+        dec_inputs.push_back(std::move(enc_out_tensor));
+
+        auto dec_outputs = g_decSession->Run(
+            Ort::RunOptions{nullptr},
+            dec_input_names, dec_inputs.data(), 3,
+            dec_output_names, 2);
+
+        float* logits = dec_outputs[0].GetTensorMutableData<float>();
+        int64_t vocab_sz = dec_outputs[0].GetTensorTypeAndShapeInfo().GetShape().back();
+
+        int best_id = 0;
+        float best_val = logits[0];
+        for (int64_t v = 1; v < vocab_sz; v++) {
+            if (logits[v] > best_val) { best_val = logits[v]; best_id = (int)v; }
+        }
+
+        if (best_id == g_eosToken) break;
+
+        auto it = g_int2voc.find(best_id);
+        if (it != g_int2voc.end() && it->second != "<GO>" && it->second != "<PAD>")
+            result += it->second;
+
+        current_token = best_id;
+
+        float* new_hidden = dec_outputs[1].GetTensorMutableData<float>();
+        std::copy(new_hidden, new_hidden + g_units, dec_hidden_vec.begin());
+    }
+
+    return result;
+}
+
+// ==============================================================================
+// BATCH INFERENCE — Encoder toplu, Decoder tek tek
+// GPU paralel encoder çalıştırıp ~2x hızlanma sağlar
+// ==============================================================================
+
+static const int BATCH_SIZE = 32;
+
+// Bir batch etiketi toplu işle
+static void batch_duzelt(std::vector<std::string>& parcalar, int start, int count) {
+    if (!g_encSession || !g_decSession || count <= 0) return;
 
     try {
         Ort::MemoryInfo mem_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-        Ort::AllocatorWithDefaultOptions allocator;
 
-        // ===== ENCODER =====
-        std::vector<int64_t> enc_input_shape = {1, (int64_t)input_ids.size()};
+        // ===== BATCH ENCODER =====
+        // Tüm batch'i tek tensor'a yaz: (batch_size, FIXED_ENC_SEQ)
+        int batch_sz = count;
+        std::vector<int64_t> batch_ids(batch_sz * FIXED_ENC_SEQ);
+
+        for (int b = 0; b < batch_sz; b++) {
+            std::string& parca = parcalar[start + b];
+            std::string trimmed = parca;
+            while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\n' || trimmed.front() == '\r'))
+                trimmed.erase(trimmed.begin());
+            while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\n' || trimmed.back() == '\r'))
+                trimmed.pop_back();
+
+            auto ids = tokenize(trimmed.empty() ? parca : trimmed);
+            std::copy(ids.begin(), ids.end(), batch_ids.begin() + b * FIXED_ENC_SEQ);
+        }
+
+        // Encoder batch input
+        std::vector<int64_t> enc_shape = {(int64_t)batch_sz, (int64_t)FIXED_ENC_SEQ};
         Ort::Value enc_input = Ort::Value::CreateTensor<int64_t>(
-            mem_info, input_ids.data(), input_ids.size(),
-            enc_input_shape.data(), enc_input_shape.size()
-        );
+            mem_info, batch_ids.data(), batch_ids.size(),
+            enc_shape.data(), enc_shape.size());
 
-        // Hidden state: zeros (1, 1, units)
-        std::vector<float> hidden_data(g_units, 0.0f);
-        std::vector<int64_t> hidden_shape = {1, 1, (int64_t)g_units};
+        // Batch hidden: (1, batch_sz, units) — tümü sıfır
+        std::vector<float> hidden_data(batch_sz * g_units, 0.0f);
+        std::vector<int64_t> hidden_shape = {1, (int64_t)batch_sz, (int64_t)g_units};
         Ort::Value enc_hidden = Ort::Value::CreateTensor<float>(
             mem_info, hidden_data.data(), hidden_data.size(),
-            hidden_shape.data(), hidden_shape.size()
-        );
+            hidden_shape.data(), hidden_shape.size());
 
-        // Encoder input/output names
         const char* enc_input_names[] = {"input", "hidden"};
         const char* enc_output_names[] = {"output", "state"};
 
@@ -384,107 +470,49 @@ static std::string cumle_duzelt(const std::string& cumle) {
         enc_inputs.push_back(std::move(enc_input));
         enc_inputs.push_back(std::move(enc_hidden));
 
+        // TEK GPU ÇAĞRISI — tüm batch encoder'dan geçer
         auto enc_outputs = g_encSession->Run(
             Ort::RunOptions{nullptr},
             enc_input_names, enc_inputs.data(), 2,
-            enc_output_names, 2
-        );
+            enc_output_names, 2);
 
-        // enc_outputs[0] = encoder output (1, seq_len, units)
-        // enc_outputs[1] = encoder state (1, 1, units)
+        // enc_outputs[0] shape: (batch_sz, FIXED_ENC_SEQ, units)
+        // enc_outputs[1] shape: (1, batch_sz, units)
+        float* all_enc_out = enc_outputs[0].GetTensorMutableData<float>();
+        float* all_enc_state = enc_outputs[1].GetTensorMutableData<float>();
+        int64_t seq_len = FIXED_ENC_SEQ;
+        int64_t out_stride = seq_len * g_units;
+        int64_t state_stride = g_units;
 
-        // Encoder output verisini kopyala (decoder'da kullanılacak)
-        auto enc_out_shape = enc_outputs[0].GetTensorTypeAndShapeInfo().GetShape();
-        int64_t seq_len = enc_out_shape[1];
-        float* enc_out_data = enc_outputs[0].GetTensorMutableData<float>();
-        std::vector<float> enc_out_vec(enc_out_data, enc_out_data + 1 * seq_len * g_units);
+        // ===== DECODER — her etiket için ayrı (sıralı) =====
+        for (int b = 0; b < batch_sz; b++) {
+            std::string& parca = parcalar[start + b];
+            std::string trimmed = parca;
+            while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\n' || trimmed.front() == '\r'))
+                trimmed.erase(trimmed.begin());
+            while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\n' || trimmed.back() == '\r'))
+                trimmed.pop_back();
 
-        // Decoder hidden = encoder state
-        float* enc_state_data = enc_outputs[1].GetTensorMutableData<float>();
-        std::vector<float> dec_hidden_vec(enc_state_data, enc_state_data + 1 * 1 * g_units);
+            if (trimmed.empty()) continue;
 
-        // ===== DECODER (token-by-token) =====
-        const char* dec_input_names[] = {"input", "hidden", "enc_output"};
-        const char* dec_output_names[] = {"output", "state"};
+            std::string corrected = decode_single(
+                all_enc_out + b * out_stride, seq_len,
+                all_enc_state + b * state_stride,
+                mem_info);
 
-        int64_t current_token = g_goToken;
-        std::string result;
-
-        for (int step = 0; step < g_maxLength; step++) {
-            // Decoder input: (1, 1) token
-            std::vector<int64_t> dec_inp_data = {current_token};
-            std::vector<int64_t> dec_inp_shape = {1, 1};
-            Ort::Value dec_input = Ort::Value::CreateTensor<int64_t>(
-                mem_info, dec_inp_data.data(), dec_inp_data.size(),
-                dec_inp_shape.data(), dec_inp_shape.size()
-            );
-
-            // Hidden: (1, 1, units)
-            Ort::Value dec_hidden = Ort::Value::CreateTensor<float>(
-                mem_info, dec_hidden_vec.data(), dec_hidden_vec.size(),
-                hidden_shape.data(), hidden_shape.size()
-            );
-
-            // Encoder output: (1, seq_len, units)
-            std::vector<int64_t> enc_out_shape_v = {1, seq_len, (int64_t)g_units};
-            Ort::Value enc_out_tensor = Ort::Value::CreateTensor<float>(
-                mem_info, enc_out_vec.data(), enc_out_vec.size(),
-                enc_out_shape_v.data(), enc_out_shape_v.size()
-            );
-
-            std::vector<Ort::Value> dec_inputs;
-            dec_inputs.push_back(std::move(dec_input));
-            dec_inputs.push_back(std::move(dec_hidden));
-            dec_inputs.push_back(std::move(enc_out_tensor));
-
-            auto dec_outputs = g_decSession->Run(
-                Ort::RunOptions{nullptr},
-                dec_input_names, dec_inputs.data(), 3,
-                dec_output_names, 2
-            );
-
-            // dec_outputs[0] = logits (1, vocab_size)
-            // dec_outputs[1] = new hidden state (1, 1, units)
-
-            float* logits = dec_outputs[0].GetTensorMutableData<float>();
-            auto logits_shape = dec_outputs[0].GetTensorTypeAndShapeInfo().GetShape();
-            int64_t vocab_sz = logits_shape.back();
-
-            // Argmax
-            int best_id = 0;
-            float best_val = logits[0];
-            for (int64_t v = 1; v < vocab_sz; v++) {
-                if (logits[v] > best_val) {
-                    best_val = logits[v];
-                    best_id = (int)v;
-                }
-            }
-
-            if (best_id == g_eosToken) break;
-
-            auto it = g_int2voc.find(best_id);
-            if (it != g_int2voc.end() && it->second != "<GO>" && it->second != "<PAD>") {
-                result += it->second;
-            }
-
-            current_token = best_id;
-
-            // Yeni hidden state'i güncelle
-            float* new_hidden = dec_outputs[1].GetTensorMutableData<float>();
-            std::copy(new_hidden, new_hidden + 1 * 1 * g_units, dec_hidden_vec.begin());
+            if (!corrected.empty())
+                parca = corrected;
         }
 
-        return result.empty() ? cumle : result;
     } catch (const Ort::Exception& e) {
-        // Hata durumunda orijinal cümleyi döndür
-        return cumle;
+        log_ekle(L"Batch hata: " + utf8_to_utf16(e.what()));
     } catch (...) {
-        return cumle;
+        log_ekle(L"Batch hata (bilinmeyen)");
     }
 }
 
 // ==============================================================================
-// DOSYA İŞLEME — MULTI-THREAD
+// DOSYA İŞLEME — BATCH ENCODER + SEQUENTIAL DECODER
 // ==============================================================================
 
 static void dosya_isle() {
@@ -522,44 +550,23 @@ static void dosya_isle() {
 
     int toplam = (int)parcalar.size();
     log_ekle(L"Toplam " + std::to_wstring(toplam) + L" etiket bulundu.");
+    log_ekle(L"Batch boyutu: " + std::to_wstring(BATCH_SIZE) + L" (GPU batch encoder)");
     progress_set(0, toplam);
 
-    // ONNX session'lar thread-safe değil, mutex ile koruyoruz
-    std::mutex onnx_mutex;
     std::atomic<int> islenen{0};
 
-    unsigned int num_threads = std::thread::hardware_concurrency();
-    if (num_threads < 1) num_threads = 4;
-    if ((int)num_threads > toplam) num_threads = toplam;
-    if (num_threads < 1) num_threads = 1;
+    log_ekle(L"Batch islem basliyor...");
 
-    log_ekle(L"Islem basliyor (" + std::to_wstring(num_threads) + L" thread)...");
-
-    auto worker = [&](unsigned int tid) {
-        for (int i = (int)tid; i < toplam; i += (int)num_threads) {
-            std::string& parca = parcalar[i];
-            std::string trimmed = parca;
-            while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\n' || trimmed.front() == '\r')) trimmed.erase(trimmed.begin());
-            while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\n' || trimmed.back() == '\r')) trimmed.pop_back();
-
-            if (!trimmed.empty()) {
-                std::string duzeltilmis;
-                {
-                    std::lock_guard<std::mutex> lock(onnx_mutex);
-                    duzeltilmis = cumle_duzelt(trimmed);
-                }
-                parca = duzeltilmis;
-            }
-            islenen.fetch_add(1, std::memory_order_relaxed);
+    // Worker thread: batch'ler halinde işle
+    std::thread worker([&]() {
+        for (int i = 0; i < toplam; i += BATCH_SIZE) {
+            int count = std::min(BATCH_SIZE, toplam - i);
+            batch_duzelt(parcalar, i, count);
+            islenen.fetch_add(count, std::memory_order_relaxed);
         }
-    };
+    });
 
-    std::vector<std::thread> threads;
-    for (unsigned int t = 0; t < num_threads; t++) {
-        threads.emplace_back(worker, t);
-    }
-
-    // Progress güncelle
+    // Progress güncelle (ana thread)
     while (islenen.load(std::memory_order_relaxed) < toplam) {
         int cur = islenen.load(std::memory_order_relaxed);
         progress_set(cur, toplam);
@@ -575,7 +582,7 @@ static void dosya_isle() {
         Sleep(100);
     }
 
-    for (auto& t : threads) t.join();
+    worker.join();
     progress_set(toplam, toplam);
     SetWindowTextW(g_hwnd, L"Turkish AI Spell Corrector");
 
